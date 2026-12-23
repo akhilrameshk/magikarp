@@ -18,6 +18,38 @@ Rules:
 COMPANY INFORMATION:
 ${faqForBot}`;
 
+// Provider: Groq (key starts with gsk_) or Claude. Override with AI_PROVIDER=groq|claude
+const KEY = process.env.GROQ_API_KEY || process.env.ANTHROPIC_API_KEY || '';
+const PROVIDER = process.env.AI_PROVIDER || (KEY.startsWith('gsk_') ? 'groq' : 'claude');
+
+async function askModel(msgs) {
+  if (PROVIDER === 'groq') {
+    const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` },
+      body: JSON.stringify({
+        model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+        max_tokens: 350,
+        temperature: 0.3,
+        messages: [{ role: 'system', content: SYSTEM }, ...msgs],
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!r.ok) { console.error('Groq error', r.status, (await r.text()).slice(0, 300)); return null; }
+    const d = await r.json();
+    return d?.choices?.[0]?.message?.content?.trim() || null;
+  }
+  const r = await fetch('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-api-key': KEY, 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify({ model: process.env.CLAUDE_MODEL || 'claude-haiku-4-5', max_tokens: 350, system: SYSTEM, messages: msgs }),
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!r.ok) { console.error('Anthropic error', r.status); return null; }
+  const d = await r.json();
+  return d?.content?.find((c) => c.type === 'text')?.text?.trim() || null;
+}
+
 export async function POST(req) {
   if (!sameOrigin(req)) return json({ error: 'Bad request' }, 400);
   if (!rateLimit(`chat:${clientIp(req)}`, 20, 10 * 60 * 1000)) return json({ reply: 'You are sending messages very quickly. Please wait a little.' }, 429);
@@ -33,22 +65,13 @@ export async function POST(req) {
   if (!msgs.length || msgs[msgs.length - 1].role !== 'user') return json({ error: 'No message' }, 400);
 
   const site = await getSettings();
-  if (site.chatbotEnabled === false || !process.env.ANTHROPIC_API_KEY) {
+  if (site.chatbotEnabled === false || !KEY) {
     return json({ reply: 'The assistant is offline right now. Please use the Request Quote form or WhatsApp and we will reply soon.' });
   }
 
   let reply = 'Sorry, I could not answer that. Please use the contact form or WhatsApp.';
   try {
-    const r = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
-      body: JSON.stringify({ model: process.env.CLAUDE_MODEL || 'claude-haiku-4-5', max_tokens: 350, system: SYSTEM, messages: msgs }),
-      signal: AbortSignal.timeout(20000),
-    });
-    if (r.ok) {
-      const d = await r.json();
-      reply = d?.content?.find((c) => c.type === 'text')?.text?.trim() || reply;
-    } else console.error('Anthropic error', r.status);
+    reply = (await askModel(msgs)) || reply;
   } catch (e) {
     console.error('Chat error', e.message);
   }
